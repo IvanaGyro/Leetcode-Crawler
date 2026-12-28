@@ -63,6 +63,7 @@ PROXY_LOGIN_ROUNDS = 2
 CLOUDFLARE_CHALLENGE_HOST = "challenges.cloudflare.com"
 CLOUDFLARE_CLICK_COOLDOWN_SECONDS = 2.0
 LOGIN_POLL_INTERVAL_MS = 500
+CONSENT_DECLINE_SELECTOR = "button.fc-cta-do-not-consent"
 
 LOGIN_ERROR_PHRASES = (
     "incorrect username",
@@ -922,6 +923,19 @@ def maybe_click_cloudflare(page: Any) -> bool:
     return _click_cloudflare_checkbox_via_cdp(page)
 
 
+def dismiss_consent_dialog(page: Any) -> bool:
+    """Decline the regional data-sharing dialog that covers the login form."""
+    try:
+        decline_button = page.locator(CONSENT_DECLINE_SELECTOR)
+        if not decline_button.is_visible():
+            return False
+        decline_button.click(timeout=2_000)
+    except Exception:
+        return False
+    print("Declined the data-sharing consent dialog.")
+    return True
+
+
 def login(page: Any, settings: Settings) -> None:
     if settings.force_session_refresh:
         try:
@@ -981,6 +995,7 @@ def login(page: Any, settings: Settings) -> None:
             form_is_visible = False
         if form_is_visible:
             break
+        dismiss_consent_dialog(page)
         challenge_was_clicked = attempt_cloudflare_click()
         if challenge_was_clicked and not form_deadline_refreshed:
             # Give the page one complete loading window after interacting with
@@ -1021,6 +1036,7 @@ def login(page: Any, settings: Settings) -> None:
             page.goto(LEETCODE_URL, wait_until="domcontentloaded")
             return
 
+        dismiss_consent_dialog(page)
         last_messages = _visible_login_messages(page)
         explicit_error = credential_error(last_messages)
         if explicit_error:
@@ -1072,6 +1088,7 @@ def login(page: Any, settings: Settings) -> None:
             page.goto(LEETCODE_URL, wait_until="domcontentloaded")
             return
 
+        dismiss_consent_dialog(page)
         attempt_cloudflare_click()
         try:
             form_is_visible = username_field.is_visible()

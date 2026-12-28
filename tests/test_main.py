@@ -707,6 +707,25 @@ def test_browser_network_failure_reports_only_the_error_code(mocker):
     context.close.assert_called_once_with()
 
 
+def test_consent_dialog_is_declined_when_visible(mocker):
+    page = mocker.Mock()
+    button = page.locator.return_value
+    button.is_visible.return_value = True
+
+    assert main.dismiss_consent_dialog(page)
+    page.locator.assert_called_once_with(main.CONSENT_DECLINE_SELECTOR)
+    button.click.assert_called_once()
+
+
+def test_missing_consent_dialog_is_ignored(mocker):
+    page = mocker.Mock()
+    button = page.locator.return_value
+    button.is_visible.return_value = False
+
+    assert not main.dismiss_consent_dialog(page)
+    button.click.assert_not_called()
+
+
 def test_cloudflare_messages_are_not_treated_as_credential_errors():
     assert main.credential_error(
         ["Verification successful", "Checking your browser"]
