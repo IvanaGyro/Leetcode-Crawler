@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 import git_operations
 import main
 
@@ -678,6 +680,31 @@ def test_missing_session_cookie_is_rejected():
         assert "session cookie" in str(exc)
     else:
         raise AssertionError("missing session cookie was accepted")
+
+
+def test_browser_network_failure_reports_only_the_error_code(mocker):
+    from patchright.sync_api import Error as BrowserError
+
+    context = mocker.Mock(pages=[mocker.Mock()])
+    mocker.patch.object(main, "launch_browser_context", return_value=context)
+    mocker.patch.object(
+        main,
+        "login",
+        side_effect=BrowserError(
+            "Page.goto: net::ERR_TIMED_OUT via secret-user@proxy.example"
+        ),
+    )
+
+    with pytest.raises(main.CrawlerError) as raised:
+        main.authenticate_candidate(mocker.Mock(), mocker.Mock())
+
+    assert str(raised.value) == (
+        "Browser operation failed during LeetCode login (net::ERR_TIMED_OUT)."
+    )
+    assert main.safe_login_failure(raised.value) == (
+        "the proxy or browser connection failed (net::ERR_TIMED_OUT)"
+    )
+    context.close.assert_called_once_with()
 
 
 def test_cloudflare_messages_are_not_treated_as_credential_errors():

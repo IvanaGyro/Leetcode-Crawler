@@ -1387,6 +1387,11 @@ def settings_for_proxy(
     )
 
 
+def network_error_code(message: str) -> str | None:
+    match = re.search(r"net::ERR_[A-Z0-9_]+", message)
+    return match.group() if match else None
+
+
 def safe_login_failure(exc: Exception) -> str:
     message = str(exc).strip()
     lowered = message.lower()
@@ -1398,12 +1403,14 @@ def safe_login_failure(exc: Exception) -> str:
     )
     if lowered.startswith(safe_prefixes):
         return message
+    error_code = network_error_code(message)
+    if error_code:
+        return f"the proxy or browser connection failed ({error_code})"
     if any(
         token in lowered
         for token in (
             "proxy",
             "tunnel",
-            "net::err",
             "err_socks",
             "err_connection",
             "response_code",
@@ -1428,7 +1435,11 @@ def authenticate_candidate(playwright: Any, settings: Settings) -> str:
             if "target page, context or browser has been closed" in detail:
                 message = "The Chrome window was closed before the crawler finished."
             else:
-                message = "Browser operation failed during LeetCode login."
+                # The raw browser error can contain proxy details, so only the
+                # Chromium error code is safe to report.
+                error_code = network_error_code(str(exc))
+                suffix = f" ({error_code})" if error_code else ""
+                message = f"Browser operation failed during LeetCode login{suffix}."
             raise CrawlerError(message) from exc
     finally:
         try:
