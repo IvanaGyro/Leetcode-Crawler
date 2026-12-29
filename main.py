@@ -1437,6 +1437,69 @@ def safe_login_failure(exc: Exception) -> str:
     return "the browser login attempt failed"
 
 
+def _describe_response(response: Any) -> str:
+    mitigation = response.headers.get("cf-mitigated")
+    suffix = f" (Cloudflare {mitigation})" if mitigation else ""
+    return f"HTTP {response.status}{suffix}"
+
+
+class LoginDiagnostics:
+    """Summarize a failed login without credentials, cookies, or proxy details."""
+
+    def __init__(self, page: Any) -> None:
+        self._page = page
+        self._document = "no response"
+        self._sign_in_requests: list[str] = []
+        page.on("response", self._record_response)
+        page.on("requestfailed", self._record_failure)
+
+    @staticmethod
+    def _is_sign_in(request: Any) -> bool:
+        url = urlsplit(request.url)
+        return (
+            request.method == "POST"
+            and url.hostname == urlsplit(LEETCODE_URL).hostname
+            and url.path.startswith("/accounts/")
+        )
+
+    def _record_response(self, response: Any) -> None:
+        request = response.request
+        if self._is_sign_in(request):
+            self._sign_in_requests.append(_describe_response(response))
+        elif (
+            request.is_navigation_request()
+            and request.frame == self._page.main_frame
+        ):
+            self._document = _describe_response(response)
+
+    def _record_failure(self, request: Any) -> None:
+        if self._is_sign_in(request):
+            code = network_error_code(str(request.failure))
+            self._sign_in_requests.append(code or "request failed")
+
+    def _challenge_is_present(self) -> bool:
+        return any(
+            urlsplit(frame.url).hostname == CLOUDFLARE_CHALLENGE_HOST
+            for frame in self._page.frames
+        )
+
+    def summary(self) -> str:
+        def inspect(check: Callable[[], Any]) -> Any:
+            try:
+                return check()
+            except Exception:
+                return "unknown"
+
+        title = " ".join(str(inspect(self._page.title)).split())[:80]
+        return (
+            f"Login diagnostics: title={title!r}, page={self._document}, "
+            f"Cloudflare widget={inspect(self._challenge_is_present)}, "
+            "Cloudflare token="
+            f"{inspect(lambda: bool(_turnstile_response(self._page)))}, "
+            f"sign-in requests={', '.join(self._sign_in_requests) or 'none'}"
+        )
+
+
 def authenticate_candidate(playwright: Any, settings: Settings) -> str:
     from patchright.sync_api import Error as BrowserError
 
@@ -1444,9 +1507,14 @@ def authenticate_candidate(playwright: Any, settings: Settings) -> str:
     try:
         page = context.pages[0] if context.pages else context.new_page()
         page.set_default_timeout(30_000)
+        diagnostics = LoginDiagnostics(page)
         try:
-            login(page, settings)
-            return extract_leetcode_session(context.cookies([LEETCODE_URL]))
+            try:
+                login(page, settings)
+                return extract_leetcode_session(context.cookies([LEETCODE_URL]))
+            except Exception:
+                print(diagnostics.summary(), file=sys.stderr)
+                raise
         except BrowserError as exc:
             detail = str(exc).strip().lower()
             if "target page, context or browser has been closed" in detail:

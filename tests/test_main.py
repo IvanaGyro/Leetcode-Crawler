@@ -707,6 +707,58 @@ def test_browser_network_failure_reports_only_the_error_code(mocker):
     context.close.assert_called_once_with()
 
 
+def _login_event(mocker, *, method, url, status=200, headers=None, frame=None):
+    request = mocker.Mock(method=method, url=url, frame=frame)
+    request.is_navigation_request.return_value = method == "GET"
+    return mocker.Mock(request=request, status=status, headers=headers or {})
+
+
+def test_login_diagnostics_report_page_and_sign_in_status(mocker):
+    page = mocker.Mock(
+        frames=[SimpleNamespace(url="https://challenges.cloudflare.com/widget")]
+    )
+    page.title.return_value = "Just a\nmoment..."
+    page.locator.return_value.count.return_value = 0
+    diagnostics = main.LoginDiagnostics(page)
+    handlers = {call.args[0]: call.args[1] for call in page.on.call_args_list}
+
+    handlers["response"](
+        _login_event(
+            mocker, method="GET", url=main.LOGIN_URL, frame=page.main_frame
+        )
+    )
+    handlers["response"](
+        _login_event(
+            mocker,
+            method="POST",
+            url=main.LOGIN_URL,
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+        )
+    )
+    handlers["requestfailed"](
+        mocker.Mock(
+            method="POST",
+            url=main.LOGIN_URL,
+            failure="net::ERR_TIMED_OUT via secret-user@proxy.example",
+        )
+    )
+
+    assert diagnostics.summary() == (
+        "Login diagnostics: title='Just a moment...', page=HTTP 200, "
+        "Cloudflare widget=True, Cloudflare token=False, "
+        "sign-in requests=HTTP 403 (Cloudflare challenge), net::ERR_TIMED_OUT"
+    )
+
+
+def test_login_diagnostics_survive_a_closed_page(mocker):
+    page = mocker.Mock()
+    page.title.side_effect = RuntimeError("closed")
+    page.locator.side_effect = RuntimeError("closed")
+
+    assert "sign-in requests=none" in main.LoginDiagnostics(page).summary()
+
+
 def test_consent_dialog_is_declined_when_visible(mocker):
     page = mocker.Mock()
     button = page.locator.return_value
