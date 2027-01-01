@@ -60,6 +60,9 @@ LEETCODE_SESSION_COOKIE = "LEETCODE_SESSION"
 DEFAULT_CONCURRENT_DOWNLOADS = 8
 MAX_CONCURRENT_DOWNLOADS = 32
 PROXY_LOGIN_ROUNDS = 2
+# Names the profile of the proxy that signed in last. It exists only while that
+# login is known to be good, so CI also uses it to decide what to cache.
+LAST_LOGIN_PROFILE_FILE = "last-login-profile"
 CLOUDFLARE_CHALLENGE_HOST = "challenges.cloudflare.com"
 CLOUDFLARE_CLICK_COOLDOWN_SECONDS = 2.0
 LOGIN_POLL_INTERVAL_MS = 500
@@ -943,16 +946,24 @@ def dismiss_consent_dialog(page: Any) -> bool:
 
 
 def login(page: Any, settings: Settings) -> None:
-    if settings.force_session_refresh:
-        try:
-            page.context.clear_cookies(name=LEETCODE_SESSION_COOKIE)
-        except Exception as exc:
-            raise CrawlerError(
-                "Could not clear the rejected LeetCode session before retrying."
-            ) from exc
-    elif has_leetcode_session(page.context.cookies([LEETCODE_URL])):
+    if not settings.force_session_refresh and has_leetcode_session(
+        page.context.cookies([LEETCODE_URL])
+    ):
         page.goto(LEETCODE_URL, wait_until="domcontentloaded")
         return
+
+    # An automated login starts without cookies from an expired or rejected
+    # session. A manual login keeps the others, such as a Google sign-in.
+    if settings.force_session_refresh or not settings.manual_login:
+        cookie_filter = (
+            {"name": LEETCODE_SESSION_COOKIE} if settings.manual_login else {}
+        )
+        try:
+            page.context.clear_cookies(**cookie_filter)
+        except Exception as exc:
+            raise CrawlerError(
+                "Could not clear old LeetCode cookies before signing in."
+            ) from exc
 
     page.goto(LOGIN_URL, wait_until="domcontentloaded")
     deadline = time.monotonic() + settings.login_timeout_seconds
@@ -1572,6 +1583,29 @@ def authenticate_candidate(playwright: Any, settings: Settings) -> str:
             pass
 
 
+def take_last_login_profile(settings: Settings) -> str:
+    """Read and remove the marker, so that it never outlives a failed login."""
+    marker = settings.browser_profile_path / LAST_LOGIN_PROFILE_FILE
+    try:
+        name = marker.read_text(encoding="utf-8").strip()
+        marker.unlink()
+    except (OSError, UnicodeError):
+        return ""
+    return name
+
+
+def save_last_login_profile(settings: Settings, selected: Settings) -> None:
+    marker = settings.browser_profile_path / LAST_LOGIN_PROFILE_FILE
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(selected.browser_profile_path.name, encoding="utf-8")
+    except OSError as exc:
+        print(
+            f"Could not remember the signed-in proxy: {exc.strerror}",
+            file=sys.stderr,
+        )
+
+
 def authenticate_with_proxies(
     playwright: Any,
     settings: Settings,
@@ -1586,9 +1620,19 @@ def authenticate_with_proxies(
         else 1
     )
     rejected_profiles: set[Path] = set()
+    numbered_candidates = list(enumerate(candidates, start=1))
+    if settings.proxy_candidates:
+        # Reuse a saved session before other proxies attempt a new login.
+        last_profile = take_last_login_profile(settings)
+        numbered_candidates.sort(
+            key=lambda candidate: settings_for_proxy(
+                settings, candidate[1]
+            ).browser_profile_path.name
+            != last_profile
+        )
 
     for round_number in range(1, rounds + 1):
-        for candidate_number, proxy in enumerate(candidates, start=1):
+        for candidate_number, proxy in numbered_candidates:
             candidate_settings = settings_for_proxy(settings, proxy)
             if candidate_settings.browser_profile_path in rejected_profiles:
                 candidate_settings = replace(
@@ -1634,6 +1678,7 @@ def authenticate_with_proxies(
                     continue
 
             if settings.proxy_candidates:
+                save_last_login_profile(settings, candidate_settings)
                 print(
                     f"Authenticated with proxy {candidate_number}/"
                     f"{len(candidates)} in round {round_number}/{rounds}."

@@ -12,6 +12,12 @@ import git_operations
 import main
 
 
+@pytest.fixture(autouse=True)
+def _run_in_temporary_directory(monkeypatch, tmp_path):
+    """Keep relative paths such as .browser-profile out of the repository."""
+    monkeypatch.chdir(tmp_path)
+
+
 def test_parse_timestamp_accepts_epoch_and_iso():
     assert main.parse_timestamp("1700000000") == 1700000000
     assert main.parse_timestamp("2024-01-01T00:00:00Z") == 1704067200
@@ -500,6 +506,72 @@ def test_proxy_rotation_validates_api_before_accepting_candidate(mocker):
         "first-cookie",
         "second-cookie",
     ]
+
+
+def _two_proxy_settings(profile_path):
+    return main.Settings(
+        config_path=Path("config.ini"),
+        submissions_path=Path("submissions"),
+        browser_profile_path=profile_path,
+        username="user",
+        password="password",
+        headless=False,
+        push=False,
+        browser_channel=None,
+        login_timeout_seconds=15,
+        request_delay_seconds=0,
+        manual_login=False,
+        proxy_candidates=(
+            main.ProxySettings("http://proxy-one.example:80", "one", "password"),
+            main.ProxySettings("http://proxy-two.example:80", "two", "password"),
+        ),
+    )
+
+
+def test_last_signed_in_proxy_is_tried_first(mocker, tmp_path, capsys):
+    settings = _two_proxy_settings(tmp_path / "profile")
+    authenticate = mocker.patch.object(
+        main,
+        "authenticate_candidate",
+        side_effect=[main.CrawlerError("form failed"), "new", "reused"],
+    )
+
+    _, first = main.authenticate_with_proxies(mocker.MagicMock(), settings)
+    session_cookie, second = main.authenticate_with_proxies(
+        mocker.MagicMock(), settings
+    )
+
+    assert session_cookie == "reused"
+    assert first.proxy == second.proxy == settings.proxy_candidates[1]
+    assert authenticate.call_count == 3
+    marker = settings.browser_profile_path / main.LAST_LOGIN_PROFILE_FILE
+    assert marker.read_text(encoding="utf-8") == second.browser_profile_path.name
+    assert "Authenticated with proxy 2/2 in round 1/2." in capsys.readouterr().out
+
+
+def test_failed_login_forgets_the_last_signed_in_proxy(mocker, tmp_path):
+    settings = _two_proxy_settings(tmp_path)
+    marker = tmp_path / main.LAST_LOGIN_PROFILE_FILE
+    marker.write_text("proxy-old", encoding="utf-8")
+    mocker.patch.object(
+        main, "authenticate_candidate", side_effect=main.CrawlerError("failed")
+    )
+
+    with pytest.raises(main.CrawlerError):
+        main.authenticate_with_proxies(mocker.MagicMock(), settings)
+
+    assert not marker.exists()
+
+
+def test_automated_login_starts_without_old_cookies(mocker, tmp_path):
+    page = mocker.MagicMock()
+    page.context.cookies.return_value = [{"name": "cf_clearance", "value": "old"}]
+    page.goto.side_effect = main.CrawlerError("stop after clearing cookies")
+
+    with pytest.raises(main.CrawlerError, match="stop after"):
+        main.login(page, _two_proxy_settings(tmp_path))
+
+    page.context.clear_cookies.assert_called_once_with()
 
 
 def test_rejected_session_is_cleared_before_profile_retry(mocker):
