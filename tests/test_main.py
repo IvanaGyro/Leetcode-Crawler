@@ -6,8 +6,16 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 import git_operations
 import main
+
+
+@pytest.fixture(autouse=True)
+def _run_in_temporary_directory(monkeypatch, tmp_path):
+    """Keep relative paths such as .browser-profile out of the repository."""
+    monkeypatch.chdir(tmp_path)
 
 
 def test_parse_timestamp_accepts_epoch_and_iso():
@@ -500,6 +508,72 @@ def test_proxy_rotation_validates_api_before_accepting_candidate(mocker):
     ]
 
 
+def _two_proxy_settings(profile_path):
+    return main.Settings(
+        config_path=Path("config.ini"),
+        submissions_path=Path("submissions"),
+        browser_profile_path=profile_path,
+        username="user",
+        password="password",
+        headless=False,
+        push=False,
+        browser_channel=None,
+        login_timeout_seconds=15,
+        request_delay_seconds=0,
+        manual_login=False,
+        proxy_candidates=(
+            main.ProxySettings("http://proxy-one.example:80", "one", "password"),
+            main.ProxySettings("http://proxy-two.example:80", "two", "password"),
+        ),
+    )
+
+
+def test_last_signed_in_proxy_is_tried_first(mocker, tmp_path, capsys):
+    settings = _two_proxy_settings(tmp_path / "profile")
+    authenticate = mocker.patch.object(
+        main,
+        "authenticate_candidate",
+        side_effect=[main.CrawlerError("form failed"), "new", "reused"],
+    )
+
+    _, first = main.authenticate_with_proxies(mocker.MagicMock(), settings)
+    session_cookie, second = main.authenticate_with_proxies(
+        mocker.MagicMock(), settings
+    )
+
+    assert session_cookie == "reused"
+    assert first.proxy == second.proxy == settings.proxy_candidates[1]
+    assert authenticate.call_count == 3
+    marker = settings.browser_profile_path / main.LAST_LOGIN_PROFILE_FILE
+    assert marker.read_text(encoding="utf-8") == second.browser_profile_path.name
+    assert "Authenticated with proxy 2/2 in round 1/2." in capsys.readouterr().out
+
+
+def test_failed_login_forgets_the_last_signed_in_proxy(mocker, tmp_path):
+    settings = _two_proxy_settings(tmp_path)
+    marker = tmp_path / main.LAST_LOGIN_PROFILE_FILE
+    marker.write_text("proxy-old", encoding="utf-8")
+    mocker.patch.object(
+        main, "authenticate_candidate", side_effect=main.CrawlerError("failed")
+    )
+
+    with pytest.raises(main.CrawlerError):
+        main.authenticate_with_proxies(mocker.MagicMock(), settings)
+
+    assert not marker.exists()
+
+
+def test_automated_login_starts_without_old_cookies(mocker, tmp_path):
+    page = mocker.MagicMock()
+    page.context.cookies.return_value = [{"name": "cf_clearance", "value": "old"}]
+    page.goto.side_effect = main.CrawlerError("stop after clearing cookies")
+
+    with pytest.raises(main.CrawlerError, match="stop after"):
+        main.login(page, _two_proxy_settings(tmp_path))
+
+    page.context.clear_cookies.assert_called_once_with()
+
+
 def test_rejected_session_is_cleared_before_profile_retry(mocker):
     proxy = main.ProxySettings(
         "http://proxy.example:80", "proxy-user", "proxy-password"
@@ -678,6 +752,125 @@ def test_missing_session_cookie_is_rejected():
         assert "session cookie" in str(exc)
     else:
         raise AssertionError("missing session cookie was accepted")
+
+
+def test_browser_network_failure_reports_only_the_error_code(mocker):
+    from patchright.sync_api import Error as BrowserError
+
+    context = mocker.Mock(pages=[mocker.Mock()])
+    mocker.patch.object(main, "launch_browser_context", return_value=context)
+    mocker.patch.object(
+        main,
+        "login",
+        side_effect=BrowserError(
+            "Page.goto: net::ERR_TIMED_OUT via secret-user@proxy.example"
+        ),
+    )
+
+    with pytest.raises(main.CrawlerError) as raised:
+        main.authenticate_candidate(mocker.Mock(), mocker.Mock())
+
+    assert str(raised.value) == (
+        "Browser operation failed during LeetCode login (net::ERR_TIMED_OUT)."
+    )
+    assert main.safe_login_failure(raised.value) == (
+        "the proxy or browser connection failed (net::ERR_TIMED_OUT)"
+    )
+    context.close.assert_called_once_with()
+
+
+def _login_event(
+    mocker, *, method, url, status=200, headers=None, frame=None, body=""
+):
+    request = mocker.Mock(method=method, url=url, frame=frame)
+    request.is_navigation_request.return_value = method == "GET"
+    response = mocker.Mock(request=request, status=status, headers=headers or {})
+    response.text.return_value = body
+    return response
+
+
+def test_login_diagnostics_report_page_and_sign_in_status(mocker):
+    page = mocker.Mock(
+        frames=[SimpleNamespace(url="https://challenges.cloudflare.com/widget")]
+    )
+    page.title.return_value = "Just a\nmoment..."
+    page.locator.return_value.count.return_value = 0
+    page.evaluate.return_value = "SwiftShader"
+    diagnostics = main.LoginDiagnostics(page)
+    handlers = {call.args[0]: call.args[1] for call in page.on.call_args_list}
+
+    handlers["response"](
+        _login_event(
+            mocker, method="GET", url=main.LOGIN_URL, frame=page.main_frame
+        )
+    )
+    handlers["response"](
+        _login_event(
+            mocker,
+            method="POST",
+            url=main.LOGIN_URL,
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+            body="<title>Forbidden</title><p>CSRF verification failed.</p>",
+        )
+    )
+    handlers["requestfailed"](
+        mocker.Mock(
+            method="POST",
+            url=main.LOGIN_URL,
+            failure="net::ERR_TIMED_OUT via secret-user@proxy.example",
+        )
+    )
+
+    assert diagnostics.summary() == (
+        "Login diagnostics: title='Just a moment...', page=HTTP 200, "
+        "Cloudflare widget=True, Cloudflare token=False, "
+        "sign-in requests=HTTP 403 (Cloudflare challenge), net::ERR_TIMED_OUT, "
+        "rejection='Forbidden CSRF verification failed.', WebGL=SwiftShader"
+    )
+
+
+def test_rejection_excerpt_hides_private_values():
+    excerpt = main._safe_excerpt(
+        "<script>var token = 1;</script><h1>Sorry, you have been blocked</h1>"
+        "my-user hunter2 user@example.com Your IP: 203.0.113.7 "
+        "2001:db8:0:1:2:3:4:5 2001:db8::1:2:3 "
+        "0123456789abcdef0123456789abcdef at 12:30:45 UTC",
+        ("my-user", "hunter2", ""),
+    )
+
+    assert excerpt == (
+        "Sorry, you have been blocked [redacted] [redacted] [redacted] "
+        "Your IP: [redacted] [redacted] [redacted] [redacted] at 12:30:45 UTC"
+    )
+    assert len(main._safe_excerpt("word " * 100, ())) <= 200
+
+
+def test_login_diagnostics_survive_a_closed_page(mocker):
+    page = mocker.Mock()
+    page.title.side_effect = RuntimeError("closed")
+    page.locator.side_effect = RuntimeError("closed")
+
+    assert "sign-in requests=none" in main.LoginDiagnostics(page).summary()
+
+
+def test_consent_dialog_is_declined_when_visible(mocker):
+    page = mocker.Mock()
+    button = page.locator.return_value
+    button.is_visible.return_value = True
+
+    assert main.dismiss_consent_dialog(page)
+    page.locator.assert_called_once_with(main.CONSENT_DECLINE_SELECTOR)
+    button.click.assert_called_once()
+
+
+def test_missing_consent_dialog_is_ignored(mocker):
+    page = mocker.Mock()
+    button = page.locator.return_value
+    button.is_visible.return_value = False
+
+    assert not main.dismiss_consent_dialog(page)
+    button.click.assert_not_called()
 
 
 def test_cloudflare_messages_are_not_treated_as_credential_errors():

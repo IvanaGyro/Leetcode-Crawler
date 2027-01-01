@@ -60,9 +60,19 @@ LEETCODE_SESSION_COOKIE = "LEETCODE_SESSION"
 DEFAULT_CONCURRENT_DOWNLOADS = 8
 MAX_CONCURRENT_DOWNLOADS = 32
 PROXY_LOGIN_ROUNDS = 2
+# Names the profile of the proxy that signed in last. It exists only while that
+# login is known to be good, so CI also uses it to decide what to cache.
+LAST_LOGIN_PROFILE_FILE = "last-login-profile"
 CLOUDFLARE_CHALLENGE_HOST = "challenges.cloudflare.com"
 CLOUDFLARE_CLICK_COOLDOWN_SECONDS = 2.0
 LOGIN_POLL_INTERVAL_MS = 500
+CONSENT_DECLINE_SELECTOR = "button.fc-cta-do-not-consent"
+WEBGL_RENDERER_SCRIPT = """() => {
+    const gl = document.createElement("canvas").getContext("webgl");
+    if (!gl) return "unavailable";
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    return gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+}"""
 
 LOGIN_ERROR_PHRASES = (
     "incorrect username",
@@ -922,17 +932,38 @@ def maybe_click_cloudflare(page: Any) -> bool:
     return _click_cloudflare_checkbox_via_cdp(page)
 
 
+def dismiss_consent_dialog(page: Any) -> bool:
+    """Decline the regional data-sharing dialog that covers the login form."""
+    try:
+        decline_button = page.locator(CONSENT_DECLINE_SELECTOR)
+        if not decline_button.is_visible():
+            return False
+        decline_button.click(timeout=2_000)
+    except Exception:
+        return False
+    print("Declined the data-sharing consent dialog.")
+    return True
+
+
 def login(page: Any, settings: Settings) -> None:
-    if settings.force_session_refresh:
-        try:
-            page.context.clear_cookies(name=LEETCODE_SESSION_COOKIE)
-        except Exception as exc:
-            raise CrawlerError(
-                "Could not clear the rejected LeetCode session before retrying."
-            ) from exc
-    elif has_leetcode_session(page.context.cookies([LEETCODE_URL])):
+    if not settings.force_session_refresh and has_leetcode_session(
+        page.context.cookies([LEETCODE_URL])
+    ):
         page.goto(LEETCODE_URL, wait_until="domcontentloaded")
         return
+
+    # An automated login starts without cookies from an expired or rejected
+    # session. A manual login keeps the others, such as a Google sign-in.
+    if settings.force_session_refresh or not settings.manual_login:
+        cookie_filter = (
+            {"name": LEETCODE_SESSION_COOKIE} if settings.manual_login else {}
+        )
+        try:
+            page.context.clear_cookies(**cookie_filter)
+        except Exception as exc:
+            raise CrawlerError(
+                "Could not clear old LeetCode cookies before signing in."
+            ) from exc
 
     page.goto(LOGIN_URL, wait_until="domcontentloaded")
     deadline = time.monotonic() + settings.login_timeout_seconds
@@ -981,6 +1012,7 @@ def login(page: Any, settings: Settings) -> None:
             form_is_visible = False
         if form_is_visible:
             break
+        dismiss_consent_dialog(page)
         challenge_was_clicked = attempt_cloudflare_click()
         if challenge_was_clicked and not form_deadline_refreshed:
             # Give the page one complete loading window after interacting with
@@ -1021,6 +1053,7 @@ def login(page: Any, settings: Settings) -> None:
             page.goto(LEETCODE_URL, wait_until="domcontentloaded")
             return
 
+        dismiss_consent_dialog(page)
         last_messages = _visible_login_messages(page)
         explicit_error = credential_error(last_messages)
         if explicit_error:
@@ -1072,6 +1105,7 @@ def login(page: Any, settings: Settings) -> None:
             page.goto(LEETCODE_URL, wait_until="domcontentloaded")
             return
 
+        dismiss_consent_dialog(page)
         attempt_cloudflare_click()
         try:
             form_is_visible = username_field.is_visible()
@@ -1387,6 +1421,11 @@ def settings_for_proxy(
     )
 
 
+def network_error_code(message: str) -> str | None:
+    match = re.search(r"net::ERR_[A-Z0-9_]+", message)
+    return match.group() if match else None
+
+
 def safe_login_failure(exc: Exception) -> str:
     message = str(exc).strip()
     lowered = message.lower()
@@ -1398,12 +1437,14 @@ def safe_login_failure(exc: Exception) -> str:
     )
     if lowered.startswith(safe_prefixes):
         return message
+    error_code = network_error_code(message)
+    if error_code:
+        return f"the proxy or browser connection failed ({error_code})"
     if any(
         token in lowered
         for token in (
             "proxy",
             "tunnel",
-            "net::err",
             "err_socks",
             "err_connection",
             "response_code",
@@ -1413,6 +1454,100 @@ def safe_login_failure(exc: Exception) -> str:
     return "the browser login attempt failed"
 
 
+def _describe_response(response: Any) -> str:
+    mitigation = response.headers.get("cf-mitigated")
+    suffix = f" (Cloudflare {mitigation})" if mitigation else ""
+    return f"HTTP {response.status}{suffix}"
+
+
+def _safe_excerpt(body: str, secrets: Sequence[str]) -> str:
+    """Reduce a response body to short visible text that is safe in public logs."""
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>|<[^>]*>", " ", body)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(
+        r"\S+@\S+"  # email addresses
+        r"|\b\d{1,3}(?:\.\d{1,3}){3}\b"  # IPv4 addresses
+        r"|(?<![\w:])(?:[0-9a-fA-F]{0,4}:){3,7}[0-9a-fA-F]{0,4}"  # IPv6 addresses
+        r"|[\w-]{24,}",  # tokens
+        "[redacted]",
+        text,
+    )
+    return " ".join(text.split())[:200]
+
+
+class LoginDiagnostics:
+    """Summarize a failed login without credentials, cookies, or proxy details."""
+
+    def __init__(self, page: Any, secrets: Sequence[str] = ()) -> None:
+        self._page = page
+        self._secrets = secrets
+        self._rejected_sign_in: Any = None
+        self._document = "no response"
+        self._sign_in_requests: list[str] = []
+        page.on("response", self._record_response)
+        page.on("requestfailed", self._record_failure)
+
+    @staticmethod
+    def _is_sign_in(request: Any) -> bool:
+        url = urlsplit(request.url)
+        return (
+            request.method == "POST"
+            and url.hostname == urlsplit(LEETCODE_URL).hostname
+            and url.path.startswith("/accounts/")
+        )
+
+    def _record_response(self, response: Any) -> None:
+        request = response.request
+        if self._is_sign_in(request):
+            self._sign_in_requests.append(_describe_response(response))
+            if response.status >= 400:
+                self._rejected_sign_in = response
+        elif (
+            request.is_navigation_request()
+            and request.frame == self._page.main_frame
+        ):
+            self._document = _describe_response(response)
+
+    def _record_failure(self, request: Any) -> None:
+        if self._is_sign_in(request):
+            code = network_error_code(str(request.failure))
+            self._sign_in_requests.append(code or "request failed")
+
+    def _challenge_is_present(self) -> bool:
+        return any(
+            urlsplit(frame.url).hostname == CLOUDFLARE_CHALLENGE_HOST
+            for frame in self._page.frames
+        )
+
+    def _webgl_renderer(self) -> str:
+        return str(self._page.evaluate(WEBGL_RENDERER_SCRIPT))
+
+    def _rejection(self) -> str:
+        if self._rejected_sign_in is None:
+            return "none"
+        return repr(_safe_excerpt(self._rejected_sign_in.text(), self._secrets))
+
+    def summary(self) -> str:
+        def inspect(check: Callable[[], Any]) -> Any:
+            try:
+                return check()
+            except Exception:
+                return "unknown"
+
+        title = " ".join(str(inspect(self._page.title)).split())[:80]
+        return (
+            f"Login diagnostics: title={title!r}, page={self._document}, "
+            f"Cloudflare widget={inspect(self._challenge_is_present)}, "
+            "Cloudflare token="
+            f"{inspect(lambda: bool(_turnstile_response(self._page)))}, "
+            f"sign-in requests={', '.join(self._sign_in_requests) or 'none'}, "
+            f"rejection={inspect(self._rejection)}, "
+            f"WebGL={inspect(self._webgl_renderer)}"
+        )
+
+
 def authenticate_candidate(playwright: Any, settings: Settings) -> str:
     from patchright.sync_api import Error as BrowserError
 
@@ -1420,21 +1555,55 @@ def authenticate_candidate(playwright: Any, settings: Settings) -> str:
     try:
         page = context.pages[0] if context.pages else context.new_page()
         page.set_default_timeout(30_000)
+        diagnostics = LoginDiagnostics(
+            page, secrets=(settings.username, settings.password)
+        )
         try:
-            login(page, settings)
-            return extract_leetcode_session(context.cookies([LEETCODE_URL]))
+            try:
+                login(page, settings)
+                return extract_leetcode_session(context.cookies([LEETCODE_URL]))
+            except Exception:
+                print(diagnostics.summary(), file=sys.stderr)
+                raise
         except BrowserError as exc:
             detail = str(exc).strip().lower()
             if "target page, context or browser has been closed" in detail:
                 message = "The Chrome window was closed before the crawler finished."
             else:
-                message = "Browser operation failed during LeetCode login."
+                # The raw browser error can contain proxy details, so only the
+                # Chromium error code is safe to report.
+                error_code = network_error_code(str(exc))
+                suffix = f" ({error_code})" if error_code else ""
+                message = f"Browser operation failed during LeetCode login{suffix}."
             raise CrawlerError(message) from exc
     finally:
         try:
             context.close()
         except Exception:
             pass
+
+
+def take_last_login_profile(settings: Settings) -> str:
+    """Read and remove the marker, so that it never outlives a failed login."""
+    marker = settings.browser_profile_path / LAST_LOGIN_PROFILE_FILE
+    try:
+        name = marker.read_text(encoding="utf-8").strip()
+        marker.unlink()
+    except (OSError, UnicodeError):
+        return ""
+    return name
+
+
+def save_last_login_profile(settings: Settings, selected: Settings) -> None:
+    marker = settings.browser_profile_path / LAST_LOGIN_PROFILE_FILE
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(selected.browser_profile_path.name, encoding="utf-8")
+    except OSError as exc:
+        print(
+            f"Could not remember the signed-in proxy: {exc.strerror}",
+            file=sys.stderr,
+        )
 
 
 def authenticate_with_proxies(
@@ -1451,9 +1620,19 @@ def authenticate_with_proxies(
         else 1
     )
     rejected_profiles: set[Path] = set()
+    numbered_candidates = list(enumerate(candidates, start=1))
+    if settings.proxy_candidates:
+        # Reuse a saved session before other proxies attempt a new login.
+        last_profile = take_last_login_profile(settings)
+        numbered_candidates.sort(
+            key=lambda candidate: settings_for_proxy(
+                settings, candidate[1]
+            ).browser_profile_path.name
+            != last_profile
+        )
 
     for round_number in range(1, rounds + 1):
-        for candidate_number, proxy in enumerate(candidates, start=1):
+        for candidate_number, proxy in numbered_candidates:
             candidate_settings = settings_for_proxy(settings, proxy)
             if candidate_settings.browser_profile_path in rejected_profiles:
                 candidate_settings = replace(
@@ -1499,6 +1678,7 @@ def authenticate_with_proxies(
                     continue
 
             if settings.proxy_candidates:
+                save_last_login_profile(settings, candidate_settings)
                 print(
                     f"Authenticated with proxy {candidate_number}/"
                     f"{len(candidates)} in round {round_number}/{rounds}."
