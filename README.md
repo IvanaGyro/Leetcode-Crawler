@@ -120,6 +120,9 @@ Configure `LEETCODE_USERNAME`, `LEETCODE_PASSWORD`, and the multiline
 downloaded Chromium is cached by operating system, architecture, and the pinned
 project dependencies.
 
-The workflow does not keep login state between runs. Every check starts with new
-browser profiles and signs in again, so a stale session or a profile from an
-earlier failure cannot affect the result.
+After a successful login, the workflow saves the browser profile of the proxy that
+signed in. Later checks try that proxy first and reuse its session until LeetCode
+ends it. A run that cannot sign in saves nothing. The profile archive is encrypted
+with `LEETCODE_PASSWORD` before it is saved to GitHub Actions cache; plaintext
+login state is never placed in Git or in the cache. Changing the LeetCode account
+or proxy list starts with new browser profiles.
