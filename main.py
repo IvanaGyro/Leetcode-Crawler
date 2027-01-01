@@ -64,6 +64,12 @@ CLOUDFLARE_CHALLENGE_HOST = "challenges.cloudflare.com"
 CLOUDFLARE_CLICK_COOLDOWN_SECONDS = 2.0
 LOGIN_POLL_INTERVAL_MS = 500
 CONSENT_DECLINE_SELECTOR = "button.fc-cta-do-not-consent"
+WEBGL_RENDERER_SCRIPT = """() => {
+    const gl = document.createElement("canvas").getContext("webgl");
+    if (!gl) return "unavailable";
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    return gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+}"""
 
 LOGIN_ERROR_PHRASES = (
     "incorrect username",
@@ -1443,11 +1449,30 @@ def _describe_response(response: Any) -> str:
     return f"HTTP {response.status}{suffix}"
 
 
+def _safe_excerpt(body: str, secrets: Sequence[str]) -> str:
+    """Reduce a response body to short visible text that is safe in public logs."""
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>|<[^>]*>", " ", body)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(
+        r"\S+@\S+"  # email addresses
+        r"|\b\d{1,3}(?:\.\d{1,3}){3}\b"  # IPv4 addresses
+        r"|(?<![\w:])(?:[0-9a-fA-F]{0,4}:){3,7}[0-9a-fA-F]{0,4}"  # IPv6 addresses
+        r"|[\w-]{24,}",  # tokens
+        "[redacted]",
+        text,
+    )
+    return " ".join(text.split())[:200]
+
+
 class LoginDiagnostics:
     """Summarize a failed login without credentials, cookies, or proxy details."""
 
-    def __init__(self, page: Any) -> None:
+    def __init__(self, page: Any, secrets: Sequence[str] = ()) -> None:
         self._page = page
+        self._secrets = secrets
+        self._rejected_sign_in: Any = None
         self._document = "no response"
         self._sign_in_requests: list[str] = []
         page.on("response", self._record_response)
@@ -1466,6 +1491,8 @@ class LoginDiagnostics:
         request = response.request
         if self._is_sign_in(request):
             self._sign_in_requests.append(_describe_response(response))
+            if response.status >= 400:
+                self._rejected_sign_in = response
         elif (
             request.is_navigation_request()
             and request.frame == self._page.main_frame
@@ -1483,6 +1510,14 @@ class LoginDiagnostics:
             for frame in self._page.frames
         )
 
+    def _webgl_renderer(self) -> str:
+        return str(self._page.evaluate(WEBGL_RENDERER_SCRIPT))
+
+    def _rejection(self) -> str:
+        if self._rejected_sign_in is None:
+            return "none"
+        return repr(_safe_excerpt(self._rejected_sign_in.text(), self._secrets))
+
     def summary(self) -> str:
         def inspect(check: Callable[[], Any]) -> Any:
             try:
@@ -1496,7 +1531,9 @@ class LoginDiagnostics:
             f"Cloudflare widget={inspect(self._challenge_is_present)}, "
             "Cloudflare token="
             f"{inspect(lambda: bool(_turnstile_response(self._page)))}, "
-            f"sign-in requests={', '.join(self._sign_in_requests) or 'none'}"
+            f"sign-in requests={', '.join(self._sign_in_requests) or 'none'}, "
+            f"rejection={inspect(self._rejection)}, "
+            f"WebGL={inspect(self._webgl_renderer)}"
         )
 
 
@@ -1507,7 +1544,9 @@ def authenticate_candidate(playwright: Any, settings: Settings) -> str:
     try:
         page = context.pages[0] if context.pages else context.new_page()
         page.set_default_timeout(30_000)
-        diagnostics = LoginDiagnostics(page)
+        diagnostics = LoginDiagnostics(
+            page, secrets=(settings.username, settings.password)
+        )
         try:
             try:
                 login(page, settings)

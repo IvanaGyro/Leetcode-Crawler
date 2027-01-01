@@ -707,10 +707,14 @@ def test_browser_network_failure_reports_only_the_error_code(mocker):
     context.close.assert_called_once_with()
 
 
-def _login_event(mocker, *, method, url, status=200, headers=None, frame=None):
+def _login_event(
+    mocker, *, method, url, status=200, headers=None, frame=None, body=""
+):
     request = mocker.Mock(method=method, url=url, frame=frame)
     request.is_navigation_request.return_value = method == "GET"
-    return mocker.Mock(request=request, status=status, headers=headers or {})
+    response = mocker.Mock(request=request, status=status, headers=headers or {})
+    response.text.return_value = body
+    return response
 
 
 def test_login_diagnostics_report_page_and_sign_in_status(mocker):
@@ -719,6 +723,7 @@ def test_login_diagnostics_report_page_and_sign_in_status(mocker):
     )
     page.title.return_value = "Just a\nmoment..."
     page.locator.return_value.count.return_value = 0
+    page.evaluate.return_value = "SwiftShader"
     diagnostics = main.LoginDiagnostics(page)
     handlers = {call.args[0]: call.args[1] for call in page.on.call_args_list}
 
@@ -734,6 +739,7 @@ def test_login_diagnostics_report_page_and_sign_in_status(mocker):
             url=main.LOGIN_URL,
             status=403,
             headers={"cf-mitigated": "challenge"},
+            body="<title>Forbidden</title><p>CSRF verification failed.</p>",
         )
     )
     handlers["requestfailed"](
@@ -747,8 +753,25 @@ def test_login_diagnostics_report_page_and_sign_in_status(mocker):
     assert diagnostics.summary() == (
         "Login diagnostics: title='Just a moment...', page=HTTP 200, "
         "Cloudflare widget=True, Cloudflare token=False, "
-        "sign-in requests=HTTP 403 (Cloudflare challenge), net::ERR_TIMED_OUT"
+        "sign-in requests=HTTP 403 (Cloudflare challenge), net::ERR_TIMED_OUT, "
+        "rejection='Forbidden CSRF verification failed.', WebGL=SwiftShader"
     )
+
+
+def test_rejection_excerpt_hides_private_values():
+    excerpt = main._safe_excerpt(
+        "<script>var token = 1;</script><h1>Sorry, you have been blocked</h1>"
+        "my-user hunter2 user@example.com Your IP: 203.0.113.7 "
+        "2001:db8:0:1:2:3:4:5 2001:db8::1:2:3 "
+        "0123456789abcdef0123456789abcdef at 12:30:45 UTC",
+        ("my-user", "hunter2", ""),
+    )
+
+    assert excerpt == (
+        "Sorry, you have been blocked [redacted] [redacted] [redacted] "
+        "Your IP: [redacted] [redacted] [redacted] [redacted] at 12:30:45 UTC"
+    )
+    assert len(main._safe_excerpt("word " * 100, ())) <= 200
 
 
 def test_login_diagnostics_survive_a_closed_page(mocker):
